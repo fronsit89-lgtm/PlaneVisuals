@@ -1,0 +1,5 @@
+{ "schemaVersion": 1, "id": "planevisuals", "version": "1.0.0", "name": "PlaneVisuals",
+  "environment": "client",
+  "entrypoints": { "client": ["dev.plane.Plane"] },
+  "mixins": ["planevisuals.mixins.json"],
+  "depends": { "minecraft": "1.21.4", "fabricloader": ">=0.16.0", "fabric-api": "*", "java": ">=21" } }
