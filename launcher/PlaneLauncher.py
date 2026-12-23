@@ -1,114 +1,156 @@
-"""PlaneVisuals Launcher: ставит Fabric, Fabric API и PlaneVisuals в отдельный профиль официального лаунчера."""
-import json, os, shutil, sys, threading, urllib.parse, urllib.request
+"""PlaneLauncher: вход через Microsoft, установка и запуск Minecraft с PlaneVisuals."""
+import json, shutil, subprocess, sys, threading, urllib.parse, urllib.request, webbrowser
 import tkinter as tk
-from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from tkinter import filedialog, messagebox
+from tkinter import messagebox
+
+import minecraft_launcher_lib as mll
 
 MC, LOADER = "1.21.4", "0.16.10"
-VERSION_ID = f"fabric-loader-{LOADER}-{MC}"
+PORT = 8765
+REDIRECT = f"http://localhost:{PORT}/callback"
+ROOT = Path(mll.utils.get_minecraft_directory()).parent / ".planevisuals"
+CONFIG = ROOT / "launcher.json"
+APP_DIR = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
 
 
-def minecraft_dir():
-    if sys.platform == "win32":
-        return Path(os.environ["APPDATA"]) / ".minecraft"
-    if sys.platform == "darwin":
-        return Path.home() / "Library/Application Support/minecraft"
-    return Path.home() / ".minecraft"
+def load():
+    try:
+        return json.loads(CONFIG.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def save(config):
+    ROOT.mkdir(parents=True, exist_ok=True)
+    CONFIG.write_text(json.dumps(config), encoding="utf-8")
+
+
+def browser_login(client_id):
+    url, state, verifier = mll.microsoft_account.get_secure_login_data(client_id, REDIRECT)
+    result = {}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path.startswith("/callback"):
+                result["url"] = f"http://localhost:{PORT}{self.path}"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write("Готово, вернись в PlaneLauncher.".encode())
+
+        def log_message(self, *args):
+            pass
+
+    with HTTPServer(("localhost", PORT), Handler) as server:
+        server.timeout = 300
+        webbrowser.open(url)
+        server.handle_request()
+    if "url" not in result:
+        raise RuntimeError("Вход не завершён. Попробуй ещё раз.")
+    code = mll.microsoft_account.parse_auth_code_url(result["url"], state)
+    return mll.microsoft_account.complete_login(client_id, None, REDIRECT, code, verifier)
+
+
+def get_account(client_id, status):
+    config = load()
+    account = None
+    if config.get("refresh_token") and config.get("client_id") == client_id:
+        status("Вхожу в аккаунт…")
+        try:
+            account = mll.microsoft_account.complete_refresh(client_id, None, REDIRECT, config["refresh_token"])
+        except mll.exceptions.InvalidRefreshToken:
+            pass
+    if account is None:
+        status("Войди в Microsoft в открывшемся браузере…")
+        account = browser_login(client_id)
+    if "name" not in account:
+        raise RuntimeError("На этом аккаунте не найден Minecraft: Java Edition.")
+    save({"client_id": client_id, "refresh_token": account["refresh_token"]})
+    return account
 
 
 def fetch(url):
-    req = urllib.request.Request(url, headers={"User-Agent": "PlaneLauncher/1.0"})
-    with urllib.request.urlopen(req, timeout=30) as r:
-        return r.read()
+    request = urllib.request.Request(url, headers={"User-Agent": "PlaneLauncher/2.0"})
+    with urllib.request.urlopen(request, timeout=60) as response:
+        return response.read()
 
 
-def install(jar, ram, status, root=None):
-    root = root or minecraft_dir()
-    profiles_file = root / "launcher_profiles.json"
-    if not profiles_file.exists():
-        raise RuntimeError("Сначала один раз запусти официальный Minecraft Launcher и закрой его.")
-
-    status("Ставлю Fabric…")
-    profile = fetch(f"https://meta.fabricmc.net/v2/versions/loader/{MC}/{LOADER}/profile/json")
-    version_dir = root / "versions" / VERSION_ID
-    version_dir.mkdir(parents=True, exist_ok=True)
-    (version_dir / f"{VERSION_ID}.json").write_bytes(profile)
-
-    game_dir = root / "planevisuals"
-    mods = game_dir / "mods"
+def install_mods():
+    mods = ROOT / "mods"
     mods.mkdir(parents=True, exist_ok=True)
+    jars = sorted(APP_DIR.glob("planevisuals*.jar"))
+    if jars:
+        shutil.copyfile(jars[-1], mods / "planevisuals.jar")
+    elif not (mods / "planevisuals.jar").exists():
+        raise RuntimeError("Положи planevisuals-1.0.0.jar рядом с лаунчером.")
+    if not list(mods.glob("fabric-api*.jar")):
+        query = urllib.parse.urlencode({"game_versions": json.dumps([MC]), "loaders": json.dumps(["fabric"])})
+        versions = json.loads(fetch(f"https://api.modrinth.com/v2/project/fabric-api/version?{query}"))
+        file = next(f for f in versions[0]["files"] if f["primary"])
+        (mods / file["filename"]).write_bytes(fetch(file["url"]))
 
-    status("Скачиваю Fabric API…")
-    query = urllib.parse.urlencode({"game_versions": json.dumps([MC]), "loaders": json.dumps(["fabric"])})
-    versions = json.loads(fetch(f"https://api.modrinth.com/v2/project/fabric-api/version?{query}"))
-    file = next(f for f in versions[0]["files"] if f["primary"])
-    data = fetch(file["url"])
-    for old in mods.glob("fabric-api*.jar"):
-        old.unlink()
-    (mods / file["filename"]).write_bytes(data)
 
-    status("Копирую PlaneVisuals…")
-    for old in mods.glob("planevisuals*.jar"):
-        if old.resolve() != Path(jar).resolve():
-            old.unlink()
-    target = mods / "planevisuals.jar"
-    if target.resolve() != Path(jar).resolve():
-        shutil.copyfile(jar, target)
-
-    status("Создаю профиль…")
-    shutil.copyfile(profiles_file, root / "launcher_profiles.backup.json")
-    config = json.loads(profiles_file.read_text(encoding="utf-8"))
-    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
-    config.setdefault("profiles", {})["planevisuals"] = {
-        "name": "PlaneVisuals", "type": "custom", "icon": "Diamond_Block",
-        "created": now, "lastUsed": now, "lastVersionId": VERSION_ID,
-        "gameDir": str(game_dir), "javaArgs": f"-Xmx{ram}G",
-    }
-    profiles_file.write_text(json.dumps(config, indent=2), encoding="utf-8")
-    status("Готово! Открой Minecraft Launcher и выбери профиль PlaneVisuals.")
+def play(client_id, ram, status):
+    account = get_account(client_id, status)
+    ROOT.mkdir(parents=True, exist_ok=True)
+    version = f"fabric-loader-{LOADER}-{MC}"
+    callback = {"setStatus": status}
+    status("Проверяю файлы игры (первый раз долго)…")
+    mll.install.install_minecraft_version(MC, ROOT, callback=callback)
+    runtime = mll.runtime.get_version_runtime_information(MC, ROOT)
+    java = mll.runtime.get_executable_path(runtime["name"], ROOT)
+    mll.fabric.install_fabric(MC, ROOT, loader_version=LOADER, callback=callback, java=java)
+    install_mods()
+    command = mll.command.get_minecraft_command(version, ROOT, {
+        "username": account["name"], "uuid": account["id"], "token": account["access_token"],
+        "executablePath": java, "jvmArguments": [f"-Xmx{ram}G"], "gameDirectory": str(ROOT),
+        "launcherName": "PlaneLauncher",
+    })
+    status("Игра запущена!")
+    with open(ROOT / "game.log", "w", encoding="utf-8") as log:
+        code = subprocess.call(command, cwd=ROOT, stdout=log, stderr=log,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    status("Игра закрыта" if code == 0 else f"Игра упала, лог: {ROOT / 'game.log'}")
 
 
 def main():
     bg, fg, accent = "#101018", "#ffffff", "#8b5cf6"
     win = tk.Tk()
-    win.title("PlaneVisuals Launcher")
-    win.geometry("440x330")
+    win.title("PlaneLauncher")
+    win.geometry("440x340")
     win.configure(bg=bg)
     tk.Label(win, text="PlaneVisuals", font=("Segoe UI", 26, "bold"), bg=bg, fg=accent).pack(pady=(18, 0))
     tk.Label(win, text=f"Minecraft {MC} • Fabric", bg=bg, fg="#aaaaaa").pack()
-
-    jar = tk.StringVar()
-    found = sorted(Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent.glob("planevisuals*.jar"))
-    if found:
-        jar.set(str(found[0]))
-    tk.Button(win, text="Выбрать .jar мода", command=lambda: jar.set(
-        filedialog.askopenfilename(filetypes=[("Mod", "*.jar")]) or jar.get())).pack(pady=(14, 4))
-    tk.Label(win, textvariable=jar, bg=bg, fg="#aaaaaa", wraplength=400).pack()
-
+    tk.Label(win, text="Application (client) ID", bg=bg, fg=fg).pack(pady=(14, 2))
+    client = tk.StringVar(value=load().get("client_id", ""))
+    tk.Entry(win, textvariable=client, width=44, justify="center").pack()
     ram = tk.IntVar(value=4)
     tk.Scale(win, from_=2, to=8, orient="horizontal", variable=ram, label="Память, ГБ",
-             length=220, bg=bg, fg=fg, highlightthickness=0).pack(pady=6)
-    status = tk.StringVar(value="Закрой Minecraft Launcher перед установкой")
-    button = tk.Button(win, text="УСТАНОВИТЬ", bg=accent, fg=fg, font=("Segoe UI", 14, "bold"), width=18)
+             length=220, bg=bg, fg=fg, highlightthickness=0).pack(pady=8)
+    status = tk.StringVar(value="Готов к запуску")
+    button = tk.Button(win, text="ИГРАТЬ", bg=accent, fg=fg, font=("Segoe UI", 16, "bold"), width=16)
 
     def ui(fn, *args):
         win.after(0, fn, *args)
 
-    def work(path, memory):
+    def work(client_id, memory):
         try:
-            install(path, memory, lambda s: ui(status.set, s))
+            play(client_id, memory, lambda s: ui(status.set, s))
+        except mll.exceptions.AzureAppNotPermitted:
+            ui(status.set, "Приложение ещё не одобрено для Minecraft")
         except Exception as e:
             ui(status.set, "Ошибка")
-            ui(messagebox.showerror, "PlaneVisuals", str(e))
+            ui(messagebox.showerror, "PlaneLauncher", f"{type(e).__name__}: {e}")
         ui(lambda: button.config(state="normal"))
 
     def start():
-        if not Path(jar.get()).is_file():
-            messagebox.showwarning("PlaneVisuals", "Выбери .jar файл мода.")
+        if not client.get().strip():
+            messagebox.showwarning("PlaneLauncher", "Вставь Application (client) ID.")
             return
         button.config(state="disabled")
-        threading.Thread(target=work, args=(jar.get(), ram.get()), daemon=True).start()
+        threading.Thread(target=work, args=(client.get().strip(), ram.get()), daemon=True).start()
 
     button.config(command=start)
     button.pack(pady=6)
